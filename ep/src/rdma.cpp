@@ -2338,6 +2338,137 @@ void local_poll_completions(ProxyCtx& S,
   // for (auto* cq : S.extra_cqs) poll_one(cq);
 }
 
+// Diagnostic for "duplicate seq N arrival" in the EFA reorder buffer of
+// remote_process_completions_normal_mode. On a duplicate, the receiver prints
+// every cell, then holds all further tail updates for that index (counted,
+// never applied) for UCCL_EP_REORDER_HOLD_MS (default 5000; 0 aborts at once,
+// as before). It then prints whether seq `expected` is missing from the
+// stream and aborts. Only the already-fatal path changes.
+namespace reorder_diag {
+struct SeqBuf {
+  uint8_t expected = 0;       // next seq expected
+  uint16_t present_mask = 0;  // bitmask of buffered seqs
+  int vals[kReorderingBufferSize] = {0};
+  uint32_t src_qps[kReorderingBufferSize] = {0};
+  // Hold state, set by the first duplicate.
+  uint64_t hold_start_ns = 0;
+  uint64_t first_expected_ns = 0;  // first seq == expected during the hold
+  uint32_t count[kReorderingBufferSize] = {0};  // arrivals since `expected`
+  std::map<uint32_t, uint32_t> qps;             // src_qp -> arrivals
+  int rank = 0, thread = 0;
+  size_t index = 0;
+};
+
+inline std::unordered_map<size_t, SeqBuf>& seqbufs() {
+  static thread_local std::unordered_map<size_t, SeqBuf> m;
+  return m;
+}
+inline int& num_holding() {
+  static thread_local int n = 0;
+  return n;
+}
+inline uint64_t now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+inline uint64_t hold_ms() {
+  static uint64_t const ms = [] {
+    char const* e = std::getenv("UCCL_EP_REORDER_HOLD_MS");
+    return e ? std::strtoull(e, nullptr, 10) : 5000ull;
+  }();
+  return ms;
+}
+
+// The 15 cells after `expected`, in stream order: seq:value:src_qp, or seq:-.
+inline void print_cells(SeqBuf const& sb, int rank, int thread, size_t index) {
+  fprintf(stderr,
+          "Error: reorder cells: rank=%d thread=%d index=%zu expected=%u "
+          "cells=",
+          rank, thread, index, sb.expected);
+  for (int k = 1; k < kReorderingBufferSize; ++k) {
+    int s = (sb.expected + k) % kReorderingBufferSize;
+    if (sb.present_mask & (1u << s))
+      fprintf(stderr, "%s%d:%d:0x%x", k > 1 ? "," : "", s, sb.vals[s],
+              sb.src_qps[s]);
+    else
+      fprintf(stderr, "%s%d:-", k > 1 ? "," : "", s);
+  }
+  fprintf(stderr, " hold_ms=%llu\n", (unsigned long long)hold_ms());
+}
+
+// Counts every arrival since `expected` stopped advancing: the parked cells
+// now, then each later arrival through hold_arrival.
+inline void start_hold(SeqBuf& sb, int rank, int thread, size_t index) {
+  sb.hold_start_ns = now_ns();
+  sb.first_expected_ns = 0;
+  sb.qps.clear();
+  for (int s = 0; s < kReorderingBufferSize; ++s) {
+    sb.count[s] = (sb.present_mask >> s) & 1u;
+    if (sb.count[s]) ++sb.qps[sb.src_qps[s]];
+  }
+  sb.rank = rank;
+  sb.thread = thread;
+  sb.index = index;
+  ++num_holding();
+}
+
+inline void hold_arrival(SeqBuf& sb, uint8_t seq, uint32_t src_qp) {
+  if (seq == sb.expected && sb.first_expected_ns == 0)
+    sb.first_expected_ns = now_ns();
+  ++sb.count[seq];
+  ++sb.qps[src_qp];
+}
+
+// A gap-free stream that starts at `expected` never delivers a seq more often
+// than the seq before it in stream order, and its counts differ by at most
+// one. So count[expected] < count[expected + 1] means `expected` itself never
+// arrived. (If the last update sent was a copy of `expected`, a lost
+// `expected` leaves equal counts and reads as no gap.)
+[[noreturn]] inline void verdict(SeqBuf const& sb) {
+  int const n = kReorderingBufferSize;
+  int const e = sb.expected;
+  auto c = [&](int k) { return sb.count[(e + k) % n]; };
+  int brk = -1;
+  for (int k = 1; k < n && brk < 0; ++k)
+    if (c(k) > c(k - 1)) brk = (e + k) % n;
+  char const* what = c(0) < c(1)             ? "expected_missing"
+                     : brk >= 0              ? "other_gap"
+                     : c(0) - c(n - 1) <= 1u ? "no_gap"
+                                             : "other_gap";
+  uint32_t total = 0;
+  for (int s = 0; s < n; ++s) total += sb.count[s];
+  double held = (now_ns() - sb.hold_start_ns) / 1e6;
+  double first = sb.first_expected_ns
+                     ? (sb.first_expected_ns - sb.hold_start_ns) / 1e6
+                     : -1.0;
+  fprintf(stderr,
+          "Error: reorder verdict: rank=%d thread=%d index=%zu expected=%d "
+          "verdict=%s gap_at=%d held_ms=%.1f arrivals=%u "
+          "first_expected_ms=%.3f counts=",
+          sb.rank, sb.thread, sb.index, e, what, brk, held, total, first);
+  for (int k = 0; k < n; ++k)
+    fprintf(stderr, "%s%d:%u", k ? "," : "", (e + k) % n, c(k));
+  fprintf(stderr, " src_qps=");
+  bool any = false;
+  for (auto const& kv : sb.qps) {
+    fprintf(stderr, "%s0x%x:%u", any ? "," : "", kv.first, kv.second);
+    any = true;
+  }
+  fprintf(stderr, "\n");
+  std::abort();
+}
+
+// Called on every poll, so a hold ends even if nothing more arrives.
+inline void tick() {
+  if (num_holding() == 0) return;
+  uint64_t const now = now_ns(), limit = hold_ms() * 1000000ull;
+  for (auto const& kv : seqbufs())
+    if (kv.second.hold_start_ns && now - kv.second.hold_start_ns >= limit)
+      verdict(kv.second);
+}
+}  // namespace reorder_diag
+
 void poll_cq_dual(ProxyCtx& S, std::unordered_set<uint64_t>& acked_wrs,
                   int thread_idx, CopyRingBuffer& g_ring,
                   std::vector<ProxyCtx*>& ctx_by_tag, void* atomic_buffer_ptr,
@@ -2359,6 +2490,7 @@ void poll_cq_dual(ProxyCtx& S, std::unordered_set<uint64_t>& acked_wrs,
   };
   if (get_cq(S)) poll_one(get_cq(S));
   // for (auto* cq : S.extra_cqs) poll_one(cq);
+  reorder_diag::tick();
 }
 
 void apply_pending_updates(ProxyCtx& ctx,
@@ -2442,16 +2574,8 @@ void remote_process_completions_normal_mode(
         assert(false &&
                "Reorderable atomic operations should not be triggered");
 #endif
-        struct SeqBuf {
-          uint8_t expected = 0;       // next seq expected
-          uint16_t present_mask = 0;  // bitmask of buffered seqs
-          int vals[kReorderingBufferSize] = {0};
-          uint32_t src_qps[kReorderingBufferSize] = {0};
-        };
-
-        // Thread-local map to maintain per-index state
-        static thread_local std::unordered_map<size_t, SeqBuf> seqbufs;
-        auto& sb = seqbufs[index];
+        // Per-thread, per-index state (reorder_diag::SeqBuf).
+        auto& sb = reorder_diag::seqbufs()[index];
 
         auto commit = [&](int delta) {
           addr64->fetch_add(delta, std::memory_order_release);
@@ -2474,7 +2598,10 @@ void remote_process_completions_normal_mode(
           report(false);
           std::abort();
         }
-        if (seq == sb.expected) {
+        if (sb.hold_start_ns) {
+          // Holding after a duplicate: count every arrival, apply none.
+          reorder_diag::hold_arrival(sb, seq, cqe.src_qp);
+        } else if (seq == sb.expected) {
           commit(value);
           sb.expected = (sb.expected + 1) % kReorderingBufferSize;
 
@@ -2493,16 +2620,13 @@ void remote_process_completions_normal_mode(
             report(false);
             std::abort();
           }
-          if (sb.present_mask & (1u << seq)) {
-            report(true);
-            std::abort();
-          }
           uint16_t bit = static_cast<uint16_t>(1u << seq);
           if (sb.present_mask & bit) {
-            // Duplicate (possible with UD/SRD). Ignore safely.
-            // If you prefer strictness, keep the abort here.
             report(true);
-            std::abort();
+            reorder_diag::print_cells(sb, my_rank, idx, index);
+            if (reorder_diag::hold_ms() == 0) std::abort();
+            reorder_diag::start_hold(sb, my_rank, idx, index);
+            reorder_diag::hold_arrival(sb, seq, cqe.src_qp);
           } else {
             sb.present_mask |= bit;
             sb.vals[seq] = value;
@@ -2868,6 +2992,7 @@ void remote_poll_completions(ProxyCtx& S, int idx, CopyRingBuffer& g_ring,
   };
   if (get_cq(S)) poll_one(get_cq(S));
   // for (auto* cq : S.extra_cqs) poll_one(cq);
+  reorder_diag::tick();
 }
 
 void remote_reg_ack_buf(ibv_pd* pd, uint64_t* ack_buf, ibv_mr*& ack_mr) {
